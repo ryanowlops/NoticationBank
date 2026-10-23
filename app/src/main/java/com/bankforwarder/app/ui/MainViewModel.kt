@@ -48,6 +48,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveFallbackWebhookUrl(url: String) {
+        viewModelScope.launch {
+            store.setFallbackWebhookUrl(url)
+            showMessage("Fallback URL saved")
+        }
+    }
+
+    fun saveWebhookSecret(secret: String) {
+        viewModelScope.launch {
+            store.setWebhookSecret(secret)
+            showMessage(if (secret.isBlank()) "Signing secret cleared" else "Signing secret saved")
+        }
+    }
+
+    fun setForwardAllFromSelected(enabled: Boolean) {
+        viewModelScope.launch { store.setForwardAllFromSelected(enabled) }
+    }
+
     fun setListenToAllApps(enabled: Boolean) {
         viewModelScope.launch { store.setListenToAllApps(enabled) }
     }
@@ -89,8 +107,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 title = "MBBank",
                 text = "NAP 500000 VND vao tai khoan ***1234. So du: 1.500.000 VND",
                 timestamp = now,
+                amount = 500_000L,
+                balance = 1_500_000L,
+                rule = "NAP",
             )
-            val result = AppGraph.webhookClient.postWithRetry(url, payload)
+            val result = AppGraph.webhookClient.postWithRetry(url, payload, settings.webhookSecret)
             store.appendLog(
                 LogEntry(
                     packageName = payload.packageName,
@@ -101,6 +122,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     attempts = result.attempts,
                     success = result.success,
                     isTest = true,
+                    note = "NAP",
                 )
             )
             transient.value = Transient()
@@ -110,6 +132,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     "Test failed — ${result.error ?: "no response"} after ${result.attempts} attempt(s)"
                 }
+            )
+        }
+    }
+
+    /** Re-sends a logged notification (e.g. after fixing the webhook server). */
+    fun resend(entry: LogEntry) {
+        viewModelScope.launch {
+            val settings = store.current()
+            if (settings.webhookUrl.isBlank()) {
+                showMessage("Save a webhook URL first")
+                return@launch
+            }
+            val payload = WebhookPayload(
+                packageName = entry.packageName,
+                title = entry.title,
+                text = entry.text,
+                timestamp = entry.timestamp,
+                rule = entry.note.substringBefore(" · ").ifBlank { null },
+            )
+            var result = AppGraph.webhookClient.postWithRetry(
+                settings.webhookUrl, payload, settings.webhookSecret,
+            )
+            var usedFallback = false
+            if (!result.success && settings.fallbackWebhookUrl.isNotBlank()) {
+                val fb = AppGraph.webhookClient.postWithRetry(
+                    settings.fallbackWebhookUrl, payload, settings.webhookSecret,
+                )
+                result = fb.copy(attempts = result.attempts + fb.attempts)
+                usedFallback = true
+            }
+            store.appendLog(
+                entry.copy(
+                    timestamp = entry.timestamp,
+                    httpStatus = result.httpStatus,
+                    attempts = result.attempts,
+                    success = result.success,
+                    note = listOfNotNull(
+                        entry.note.substringBefore(" · ").ifBlank { null },
+                        "resend",
+                        if (usedFallback) "fallback" else null,
+                    ).joinToString(" · "),
+                )
+            )
+            showMessage(
+                if (result.success) "Resent — HTTP ${result.httpStatus}"
+                else "Resend failed — ${result.error ?: "no response"}"
             )
         }
     }

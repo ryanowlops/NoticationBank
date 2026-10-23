@@ -4,14 +4,33 @@ A lightweight Android app (Kotlin + Jetpack Compose, single module) that listens
 for banking-app notifications and forwards **deposit alerts** to your own
 webhook URL as JSON.
 
-When a notification from a selected bank contains a deposit pattern
-(`NAP 500000`, `NAP 1.500.000`, …), the app POSTs:
+When a notification from a selected bank looks like money coming in, the app POSTs:
 
 ```json
-{"package":"com.mbmobile","title":"MBBank","text":"NAP 500000 VND vao tai khoan ***1234","timestamp":1729670400000}
+{"package":"com.mbmobile","title":"MBBank","text":"NAP 500000 VND vao tai khoan ***1234. So du: 1.500.000 VND","timestamp":1729670400000,"amount":500000,"balance":1500000,"rule":"NAP"}
 ```
 
-`timestamp` is the notification's post time in epoch milliseconds.
+`timestamp` is the notification's post time in epoch milliseconds. `amount`,
+`balance` and `rule` are enrichment fields (v1.1+) and are omitted when they
+could not be extracted.
+
+## What's new in 1.1.0
+
+- **More deposit patterns** — besides `NAP …`: balance-increase phrasing
+  ("Số dư tăng …", diacritics-insensitive), explicit credits (`+500,000 VND`),
+  and "tiền vào / nhận tiền" phrasing. Expenses (`-500,000 VND`) never match.
+  The matched rule's name travels in the payload's `rule` field.
+- **Balance extraction** — "So du: 1.500.000" is parsed into `balance`.
+- **HMAC signing** — optional secret; deliveries carry
+  `X-Bank-Forwarder-Signature: sha256=<HMAC-SHA256 of the JSON body>`.
+- **Fallback webhook URL** — tried automatically when the primary fails
+  after all retries.
+- **Forward all notifications** toggle — forward everything from the
+  listened apps, not only deposits.
+- **De-duplication** — the same notification re-posted by Android within
+  5 minutes is forwarded only once.
+- **Bigger, smarter log** — keeps the last 50 entries, with All / Success /
+  Failed filters and a per-entry **Resend** button.
 
 ## Features
 
@@ -130,10 +149,9 @@ Return `2xx` for success. `429`/`5xx` and network errors are retried up to
 
 ## Notes & limits
 
-- Detection follows the requested pattern: the text must contain `NAP`
-  followed by an amount. Banks that phrase deposits differently
-  (e.g. `+500,000 VND` / "Số dư tăng") are **not** forwarded — extend
-  `DepositDetector` if you need more patterns.
+- Detection covers the patterns listed above. A bank inventing yet another
+  phrasing will need a new rule in `DepositDetector` (it's a small ordered
+  list of regexes — PRs welcome).
 - Cleartext HTTP is allowed because webhook endpoints are often LAN servers
   (n8n, Home Assistant, …). Prefer `https://` whenever possible.
 - The listener only sees notifications posted *while access is granted*;

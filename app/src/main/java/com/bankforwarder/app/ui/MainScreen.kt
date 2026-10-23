@@ -95,9 +95,15 @@ fun MainScreen(viewModel: MainViewModel) {
             item {
                 WebhookCard(
                     savedUrl = state.settings.webhookUrl,
+                    savedFallbackUrl = state.settings.fallbackWebhookUrl,
+                    savedSecret = state.settings.webhookSecret,
                     testInFlight = state.testInFlight,
                     message = state.message,
-                    onSave = viewModel::saveWebhookUrl,
+                    onSave = { url, fallback, secret ->
+                        viewModel.saveWebhookUrl(url)
+                        viewModel.saveFallbackWebhookUrl(fallback)
+                        viewModel.saveWebhookSecret(secret)
+                    },
                     onTest = viewModel::sendTestWebhook,
                 )
             }
@@ -105,9 +111,11 @@ fun MainScreen(viewModel: MainViewModel) {
             item {
                 BankSelectionCard(
                     listenToAll = state.settings.listenToAllApps,
+                    forwardAll = state.settings.forwardAllFromSelected,
                     selected = state.settings.selectedPackages,
                     custom = state.settings.customPackages,
                     onToggleAll = viewModel::setListenToAllApps,
+                    onToggleForwardAll = viewModel::setForwardAllFromSelected,
                     onToggleBank = viewModel::setBankSelected,
                     onAddCustom = viewModel::addCustomPackage,
                     onRemoveCustom = viewModel::removeCustomPackage,
@@ -118,6 +126,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 LogCard(
                     entries = state.log,
                     onClear = viewModel::clearLog,
+                    onResend = viewModel::resend,
                 )
             }
 
@@ -202,21 +211,28 @@ private fun StatusRow(label: String, ok: Boolean, okText: String, badText: Strin
 @Composable
 private fun WebhookCard(
     savedUrl: String,
+    savedFallbackUrl: String,
+    savedSecret: String,
     testInFlight: Boolean,
     message: String?,
-    onSave: (String) -> Unit,
+    onSave: (String, String, String) -> Unit,
     onTest: () -> Unit,
 ) {
-    // Local field state, re-seeded whenever the saved value changes.
+    // Local field state, re-seeded whenever the saved values change.
     var field by remember(savedUrl) { mutableStateOf(savedUrl) }
+    var fallbackField by remember(savedFallbackUrl) { mutableStateOf(savedFallbackUrl) }
+    var secretField by remember(savedSecret) { mutableStateOf(savedSecret) }
+    val dirty = field.trim() != savedUrl ||
+        fallbackField.trim() != savedFallbackUrl || secretField != savedSecret
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
             Text("Webhook", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(4.dp))
             Text(
-                "Deposit notifications (NAP …) are POSTed to this URL as JSON: " +
-                    "{\"package\", \"title\", \"text\", \"timestamp\"}. Retried up to 3 times.",
+                "Deposit notifications are POSTed as JSON: {\"package\", \"title\", " +
+                    "\"text\", \"timestamp\", \"amount\", \"balance\", \"rule\"}. " +
+                    "Retried up to 3 times.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -230,10 +246,36 @@ private fun WebhookCard(
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = fallbackField,
+                onValueChange = { fallbackField = it },
+                label = { Text("Fallback webhook URL (optional)") },
+                placeholder = { Text("https://backup.example.com/webhook") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = secretField,
+                onValueChange = { secretField = it },
+                label = { Text("Signing secret (optional)") },
+                placeholder = { Text("HMAC-SHA256 secret") },
+                singleLine = true,
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "With a secret set, each POST is signed in the header " +
+                    "X-Bank-Forwarder-Signature: sha256=…",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
-                    onClick = { onSave(field) },
-                    enabled = field.trim() != savedUrl,
+                    onClick = { onSave(field, fallbackField, secretField) },
+                    enabled = dirty,
                 ) { Text("Save") }
                 OutlinedButton(
                     onClick = onTest,
@@ -255,9 +297,11 @@ private fun WebhookCard(
 @Composable
 private fun BankSelectionCard(
     listenToAll: Boolean,
+    forwardAll: Boolean,
     selected: Set<String>,
     custom: Set<String>,
     onToggleAll: (Boolean) -> Unit,
+    onToggleForwardAll: (Boolean) -> Unit,
     onToggleBank: (String, Boolean) -> Unit,
     onAddCustom: (String) -> Unit,
     onRemoveCustom: (String) -> Unit,
@@ -286,6 +330,21 @@ private fun BankSelectionCard(
                     )
                 }
                 Switch(checked = listenToAll, onCheckedChange = onToggleAll)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Forward all notifications", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "From the listened apps — including spending, not only deposits",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = forwardAll, onCheckedChange = onToggleForwardAll)
             }
 
             if (!listenToAll) {
@@ -358,9 +417,21 @@ private fun BankSelectionCard(
     }
 }
 
+private enum class LogFilter { ALL, SUCCESS, FAILED }
+
 @Composable
-private fun LogCard(entries: List<LogEntry>, onClear: () -> Unit) {
+private fun LogCard(
+    entries: List<LogEntry>,
+    onClear: () -> Unit,
+    onResend: (LogEntry) -> Unit,
+) {
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss dd/MM/yyyy", Locale.getDefault()) }
+    var filter by remember { mutableStateOf(LogFilter.ALL) }
+    val visible = when (filter) {
+        LogFilter.ALL -> entries
+        LogFilter.SUCCESS -> entries.filter { it.success }
+        LogFilter.FAILED -> entries.filter { !it.success }
+    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -391,13 +462,39 @@ private fun LogCard(entries: List<LogEntry>, onClear: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                entries.forEachIndexed { index, entry ->
-                    if (index > 0) {
-                        Spacer(Modifier.height(10.dp))
-                        HorizontalDivider()
-                        Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.FilterChip(
+                        selected = filter == LogFilter.ALL,
+                        onClick = { filter = LogFilter.ALL },
+                        label = { Text("All (${entries.size})") },
+                    )
+                    androidx.compose.material3.FilterChip(
+                        selected = filter == LogFilter.SUCCESS,
+                        onClick = { filter = LogFilter.SUCCESS },
+                        label = { Text("Success (${entries.count { it.success }})") },
+                    )
+                    androidx.compose.material3.FilterChip(
+                        selected = filter == LogFilter.FAILED,
+                        onClick = { filter = LogFilter.FAILED },
+                        label = { Text("Failed (${entries.count { !it.success }})") },
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                if (visible.isEmpty()) {
+                    Text(
+                        "Nothing in this filter.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    visible.forEachIndexed { index, entry ->
+                        if (index > 0) {
+                            Spacer(Modifier.height(10.dp))
+                            HorizontalDivider()
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        LogRow(entry = entry, timeFormat = timeFormat, onResend = onResend)
                     }
-                    LogRow(entry = entry, timeFormat = timeFormat)
                 }
             }
         }
@@ -405,7 +502,7 @@ private fun LogCard(entries: List<LogEntry>, onClear: () -> Unit) {
 }
 
 @Composable
-private fun LogRow(entry: LogEntry, timeFormat: SimpleDateFormat) {
+private fun LogRow(entry: LogEntry, timeFormat: SimpleDateFormat, onResend: (LogEntry) -> Unit) {
     val statusText: String
     val statusOk: Boolean
     when {
@@ -462,9 +559,21 @@ private fun LogRow(entry: LogEntry, timeFormat: SimpleDateFormat) {
             overflow = TextOverflow.Ellipsis,
         )
         Text(
-            "${timeFormat.format(Date(entry.timestamp))} • ${entry.attempts} attempt(s)",
+            buildString {
+                append(timeFormat.format(Date(entry.timestamp)))
+                append(" • ")
+                append(entry.attempts)
+                append(" attempt(s)")
+                if (entry.note.isNotBlank()) {
+                    append(" • ")
+                    append(entry.note)
+                }
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (!entry.success) {
+            TextButton(onClick = { onResend(entry) }) { Text("Resend") }
+        }
     }
 }

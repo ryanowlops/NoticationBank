@@ -14,10 +14,12 @@ data class LogEntry(
     val success: Boolean,
     /** True when this entry came from the "Test webhook" button. */
     val isTest: Boolean = false,
+    /** Short annotation, e.g. the detector rule ("NAP") or "fallback" / "resend". */
+    val note: String = "",
 ) {
     companion object {
         /** The activity log keeps only the most recent entries. */
-        const val MAX_ENTRIES = 10
+        const val MAX_ENTRIES = 50
     }
 }
 
@@ -26,7 +28,8 @@ data class LogEntry(
  * RS (U+001E), fields by US (U+001F), with `%`-escaping inside fields so any
  * notification text round-trips safely through a single DataStore string.
  *
- * Field order: package, title, text, timestamp, httpStatus, attempts, success, isTest
+ * Field order: package, title, text, timestamp, httpStatus, attempts, success,
+ * isTest, note. Entries written by v1.0 (8 fields) still decode — note = "".
  *
  * Pure Kotlin — unit-testable on the JVM.
  */
@@ -46,6 +49,7 @@ object LogCodec {
                 entry.attempts.toString(),
                 if (entry.success) "1" else "0",
                 if (entry.isTest) "1" else "0",
+                escape(entry.note),
             ).joinToString(FIELD_SEP.toString())
         }
 
@@ -63,6 +67,7 @@ object LogCodec {
                 attempts = f[5].toIntOrNull() ?: 1,
                 success = f[6] == "1",
                 isTest = f[7] == "1",
+                note = if (f.size >= 9) unescape(f[8]) else "",
             )
         }
     }

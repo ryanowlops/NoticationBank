@@ -1,39 +1,99 @@
 package com.bankforwarder.app.core
 
+import java.text.Normalizer
+
 /**
- * Detects an incoming-money ("nạp tiền") notification.
+ * Detects an incoming-money notification and extracts amount + balance.
  *
- * Spec pattern: `NAP\s*(\d+)` — matched case-insensitively, and the captured
- * amount is allowed to carry thousand separators (`500.000`, `1,500,000`),
- * which is how Vietnamese banking apps actually format amounts.
+ * Matching runs on a diacritic-stripped, upper-cased copy of the text, so the
+ * same rules catch "Số dư tăng", "SO DU TANG" and "số dư tăng".
  *
- * Pure Kotlin (no Android imports) so it is unit-testable on the JVM.
+ * Rules (first match wins):
+ *  1. `NAP` — the original spec pattern: `NAP\s*(\d+)`, tolerant of thousand
+ *     separators (`NAP 1.500.000`).
+ *  2. `SO DU TANG` — "balance increased by …".
+ *  3. `+amount VND/DONG` — an explicit signed credit, e.g. `+500,000 VND`.
+ *     A matching `-amount VND` is an expense and never matches.
+ *  4. `TIEN VAO` / `NHAN TIEN` — "money in" / "received money" phrasing.
+ *
+ * Pure Kotlin (java.text.Normalizer only) — unit-testable on the JVM.
  */
 object DepositDetector {
 
-    private val PATTERN = Regex("""NAP\s*([0-9][0-9.,]*)""", RegexOption.IGNORE_CASE)
-
     data class Deposit(
-        /** The amount exactly as it appeared in the text, e.g. "500.000". */
+        /** The amount exactly as it appeared, e.g. "1.500.000". */
         val rawAmount: String,
-        /** Digits only, e.g. "500000". */
+        /** Digits only, e.g. "1500000". */
         val amountDigits: String,
         /** Parsed amount, or null if it overflows a Long. */
         val amount: Long?,
+        /** Name of the rule that matched: NAP / SO_DU_TANG / PLUS_VND / TIEN_VAO. */
+        val rule: String,
+        /** Account balance after the transaction, when the text states one. */
+        val balance: Long? = null,
+    )
+
+    private val AMOUNT = """([0-9][0-9.,]*)"""
+
+    private val RULES: List<Pair<String, Regex>> = listOf(
+        "NAP" to Regex("""NAP\s*$AMOUNT"""),
+        "SO_DU_TANG" to Regex("""SO DU TANG\s*:?\s*\+?\s*$AMOUNT"""),
+        "PLUS_VND" to Regex("""\+\s*$AMOUNT\s*(?:VND|DONG|D)\b"""),
+        "TIEN_VAO" to Regex("""(?:TIEN VAO|NHAN TIEN|NHAN DUOC)[^0-9]{0,30}\+?\s*$AMOUNT"""),
+    )
+
+    private val BALANCE_PATTERNS: List<Regex> = listOf(
+        Regex("""(?:SO DU|SD)\s*:\s*\+?$AMOUNT"""),
+        Regex("""BALANCE\s*:?\s*$AMOUNT"""),
     )
 
     fun find(text: String): Deposit? {
-        val match = PATTERN.find(text) ?: return null
-        val raw = match.groupValues[1].trimEnd('.', ',')
-        if (raw.isEmpty()) return null
-        val digits = raw.filter { it.isDigit() }
-        if (digits.isEmpty()) return null
-        return Deposit(
-            rawAmount = raw,
-            amountDigits = digits,
-            amount = digits.toLongOrNull(),
-        )
+        if (text.isBlank()) return null
+        val normalized = normalize(text)
+        for ((rule, regex) in RULES) {
+            val match = regex.find(normalized) ?: continue
+            val raw = match.groupValues[1].trimEnd('.', ',')
+            val digits = raw.filter { it.isDigit() }
+            if (digits.isEmpty()) continue
+            return Deposit(
+                rawAmount = raw,
+                amountDigits = digits,
+                amount = digits.toLongOrNull(),
+                rule = rule,
+                balance = extractBalance(normalized),
+            )
+        }
+        return null
     }
 
     fun isDeposit(text: String): Boolean = find(text) != null
+
+    /** Balance stated in the text ("So du: 1.500.000", "SD: 250000"), if any. */
+    fun extractBalance(text: String): Long? {
+        val normalized = normalize(text)
+        for (regex in BALANCE_PATTERNS) {
+            val match = regex.find(normalized) ?: continue
+            val digits = match.groupValues[1].filter { it.isDigit() }
+            return digits.toLongOrNull()
+        }
+        return null
+    }
+
+    /**
+     * Upper-cases and strips Vietnamese diacritics:
+     * "Số dư tăng" -> "SO DU TANG", "đồng" -> "DONG".
+     */
+    internal fun normalize(text: String): String {
+        val decomposed = Normalizer.normalize(text, Normalizer.Form.NFD)
+        val sb = StringBuilder(decomposed.length)
+        for (ch in decomposed) {
+            when {
+                ch == 'đ' -> sb.append('d')
+                ch == 'Đ' -> sb.append('D')
+                Character.getType(ch) == Character.NON_SPACING_MARK.toInt() -> Unit
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString().uppercase()
+    }
 }

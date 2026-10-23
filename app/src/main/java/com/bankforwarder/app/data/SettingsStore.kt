@@ -20,7 +20,13 @@ import kotlinx.coroutines.launch
 /** Immutable snapshot of everything the listener service needs to decide + forward. */
 data class SettingsSnapshot(
     val webhookUrl: String = "",
+    /** Tried when the primary URL fails after all retries. */
+    val fallbackWebhookUrl: String = "",
+    /** When set, deliveries are HMAC-SHA256 signed with this secret. */
+    val webhookSecret: String = "",
     val listenToAllApps: Boolean = false,
+    /** Forward EVERY notification from a listened app, not only deposits. */
+    val forwardAllFromSelected: Boolean = false,
     val selectedPackages: Set<String> = BankApps.KNOWN_PACKAGES,
     val customPackages: Set<String> = emptySet(),
 ) {
@@ -66,6 +72,18 @@ class SettingsStore(context: Context) {
         store.edit { it[KEY_WEBHOOK_URL] = url.trim() }
     }
 
+    suspend fun setFallbackWebhookUrl(url: String) {
+        store.edit { it[KEY_FALLBACK_URL] = url.trim() }
+    }
+
+    suspend fun setWebhookSecret(secret: String) {
+        store.edit { it[KEY_WEBHOOK_SECRET] = secret }
+    }
+
+    suspend fun setForwardAllFromSelected(enabled: Boolean) {
+        store.edit { it[KEY_FORWARD_ALL] = enabled }
+    }
+
     suspend fun setListenToAllApps(enabled: Boolean) {
         store.edit { it[KEY_LISTEN_ALL] = enabled }
     }
@@ -108,13 +126,19 @@ class SettingsStore(context: Context) {
 
     private fun Preferences.toSnapshot(): SettingsSnapshot = SettingsSnapshot(
         webhookUrl = this[KEY_WEBHOOK_URL] ?: "",
+        fallbackWebhookUrl = this[KEY_FALLBACK_URL] ?: "",
+        webhookSecret = this[KEY_WEBHOOK_SECRET] ?: "",
         listenToAllApps = this[KEY_LISTEN_ALL] ?: false,
+        forwardAllFromSelected = this[KEY_FORWARD_ALL] ?: false,
         selectedPackages = this[KEY_SELECTED_PACKAGES] ?: BankApps.KNOWN_PACKAGES,
         customPackages = this[KEY_CUSTOM_PACKAGES] ?: emptySet(),
     )
 
     private companion object {
         val KEY_WEBHOOK_URL = stringPreferencesKey("webhook_url")
+        val KEY_FALLBACK_URL = stringPreferencesKey("fallback_webhook_url")
+        val KEY_WEBHOOK_SECRET = stringPreferencesKey("webhook_secret")
+        val KEY_FORWARD_ALL = booleanPreferencesKey("forward_all_from_selected")
         val KEY_LISTEN_ALL = booleanPreferencesKey("listen_to_all_apps")
         val KEY_SELECTED_PACKAGES = stringSetPreferencesKey("selected_packages")
         val KEY_CUSTOM_PACKAGES = stringSetPreferencesKey("custom_packages")

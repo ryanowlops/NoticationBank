@@ -27,7 +27,11 @@ class WebhookClient(
         val error: String? = null,
     )
 
-    suspend fun postWithRetry(url: String, payload: WebhookPayload): Result =
+    /**
+     * @param secret when non-blank, the body is HMAC-SHA256 signed and sent
+     * in the `X-Bank-Forwarder-Signature` header (see [HmacSigner]).
+     */
+    suspend fun postWithRetry(url: String, payload: WebhookPayload, secret: String = ""): Result =
         withContext(Dispatchers.IO) {
             val json = payload.toJson()
             var attempt = 0
@@ -38,12 +42,19 @@ class WebhookClient(
                 attempt++
                 if (attempt > 1) delay(RetryPolicy.backoffMs(attempt))
                 try {
-                    val request = Request.Builder()
+                    val builder = Request.Builder()
                         .url(url)
                         .post(json.toRequestBody(JSON_MEDIA_TYPE))
                         .header("Content-Type", "application/json")
-                        .header("User-Agent", "BankWebhookForwarder/1.0")
-                        .build()
+                        .header("User-Agent", "BankWebhookForwarder/1.1")
+                        .header("X-Bank-Forwarder-Event", "bank.notification")
+                    if (secret.isNotBlank()) {
+                        builder.header(
+                            "X-Bank-Forwarder-Signature",
+                            HmacSigner.headerValue(secret, json),
+                        )
+                    }
+                    val request = builder.build()
                     client.newCall(request).execute().use { response ->
                         lastStatus = response.code
                         lastError = if (response.isSuccessful) null else "HTTP ${response.code}"
