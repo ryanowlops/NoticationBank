@@ -1,11 +1,16 @@
 name: Build APK
 
 # Builds the debug APK (and runs the JVM unit tests) on GitHub-hosted runners.
+# The APK + build log are published to the public Release "apk-latest",
+# so the APK can be downloaded straight onto a phone without signing in.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -24,14 +29,34 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Unit tests
-        run: gradle testDebugUnitTest --stacktrace
+      - name: Unit tests + build debug APK
+        run: |
+          set -o pipefail
+          gradle testDebugUnitTest assembleDebug --stacktrace 2>&1 | tee build.log
 
-      - name: Build debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          cp build.log out/build.log || true
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          if [ -f "$APK" ]; then cp "$APK" out/bank-webhook-forwarder.apk; fi
+          ls -la out/
 
-      - name: Upload APK
+      - name: Upload workflow artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bank-webhook-forwarder-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: bank-webhook-forwarder-debug
+          path: out/
+          if-no-files-found: warn
+
+      - name: Publish APK + log to release
+        if: always() && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-latest
+          name: Bank Webhook Forwarder APK (latest)
+          body: Latest debug APK of Bank Webhook Forwarder + the CI build log.
+          files: out/*
+          fail_on_unmatched_files: false
