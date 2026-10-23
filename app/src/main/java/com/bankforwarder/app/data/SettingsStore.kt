@@ -1,0 +1,123 @@
+package com.bankforwarder.app.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.bankforwarder.app.core.BankApps
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+
+/** Immutable snapshot of everything the listener service needs to decide + forward. */
+data class SettingsSnapshot(
+    val webhookUrl: String = "",
+    val listenToAllApps: Boolean = false,
+    val selectedPackages: Set<String> = BankApps.KNOWN_PACKAGES,
+    val customPackages: Set<String> = emptySet(),
+) {
+    /** Packages the listener reacts to (ignored when [listenToAllApps] is on). */
+    val listenedPackages: Set<String> get() = selectedPackages + customPackages
+
+    fun accepts(packageName: String): Boolean =
+        listenToAllApps || packageName in listenedPackages
+}
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
+
+/**
+ * Single source of truth for settings + the activity log, backed by DataStore.
+ *
+ * The listener service cannot suspend on every notification, so a background
+ * collector keeps [cached] up to date and the service reads it synchronously.
+ */
+class SettingsStore(context: Context) {
+
+    private val store = context.applicationContext.dataStore
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    var cached: SettingsSnapshot = SettingsSnapshot()
+        private set
+
+    init {
+        scope.launch {
+            settings.collect { cached = it }
+        }
+    }
+
+    val settings: Flow<SettingsSnapshot> = store.data.map { prefs -> prefs.toSnapshot() }
+
+    val logEntries: Flow<List<LogEntry>> = store.data.map { prefs ->
+        LogCodec.decode(prefs[KEY_LOG])
+    }
+
+    suspend fun current(): SettingsSnapshot = settings.first()
+
+    suspend fun setWebhookUrl(url: String) {
+        store.edit { it[KEY_WEBHOOK_URL] = url.trim() }
+    }
+
+    suspend fun setListenToAllApps(enabled: Boolean) {
+        store.edit { it[KEY_LISTEN_ALL] = enabled }
+    }
+
+    suspend fun setBankSelected(packageName: String, selected: Boolean) {
+        store.edit { prefs ->
+            val current = prefs[KEY_SELECTED_PACKAGES] ?: BankApps.KNOWN_PACKAGES
+            prefs[KEY_SELECTED_PACKAGES] =
+                if (selected) current + packageName else current - packageName
+        }
+    }
+
+    suspend fun addCustomPackage(packageName: String) {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return
+        store.edit { prefs ->
+            val current = prefs[KEY_CUSTOM_PACKAGES] ?: emptySet()
+            prefs[KEY_CUSTOM_PACKAGES] = current + pkg
+        }
+    }
+
+    suspend fun removeCustomPackage(packageName: String) {
+        store.edit { prefs ->
+            val current = prefs[KEY_CUSTOM_PACKAGES] ?: emptySet()
+            prefs[KEY_CUSTOM_PACKAGES] = current - packageName
+        }
+    }
+
+    /** Prepends [entry] to the log, keeping only the newest [LogEntry.MAX_ENTRIES]. */
+    suspend fun appendLog(entry: LogEntry) {
+        store.edit { prefs ->
+            val existing = LogCodec.decode(prefs[KEY_LOG])
+            prefs[KEY_LOG] = LogCodec.encode((listOf(entry) + existing).take(LogEntry.MAX_ENTRIES))
+        }
+    }
+
+    suspend fun clearLog() {
+        store.edit { it.remove(KEY_LOG) }
+    }
+
+    private fun Preferences.toSnapshot(): SettingsSnapshot = SettingsSnapshot(
+        webhookUrl = this[KEY_WEBHOOK_URL] ?: "",
+        listenToAllApps = this[KEY_LISTEN_ALL] ?: false,
+        selectedPackages = this[KEY_SELECTED_PACKAGES] ?: BankApps.KNOWN_PACKAGES,
+        customPackages = this[KEY_CUSTOM_PACKAGES] ?: emptySet(),
+    )
+
+    private companion object {
+        val KEY_WEBHOOK_URL = stringPreferencesKey("webhook_url")
+        val KEY_LISTEN_ALL = booleanPreferencesKey("listen_to_all_apps")
+        val KEY_SELECTED_PACKAGES = stringSetPreferencesKey("selected_packages")
+        val KEY_CUSTOM_PACKAGES = stringSetPreferencesKey("custom_packages")
+        val KEY_LOG = stringPreferencesKey("activity_log")
+    }
+}

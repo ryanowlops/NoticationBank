@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Base theme is only the pre-Compose splash window; the UI itself is
+         drawn entirely by Jetpack Compose Material 3. -->
+    <style name="Theme.BankForwarder" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>
