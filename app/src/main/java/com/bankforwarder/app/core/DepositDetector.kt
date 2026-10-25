@@ -9,12 +9,20 @@ import java.text.Normalizer
  * same rules catch "Số dư tăng", "SO DU TANG" and "số dư tăng".
  *
  * Rules (first match wins):
- *  1. `NAP` — the original spec pattern: `NAP\s*(\d+)`, tolerant of thousand
- *     separators (`NAP 1.500.000`).
- *  2. `SO DU TANG` — "balance increased by …".
- *  3. `+amount VND/DONG` — an explicit signed credit, e.g. `+500,000 VND`.
+ *  1. `SO DU TANG` — "balance increased by …".
+ *  2. `+amount VND/DONG` — an explicit signed credit, e.g. `+500,000 VND`.
  *     A matching `-amount VND` is an expense and never matches.
- *  4. `TIEN VAO` / `NHAN TIEN` — "money in" / "received money" phrasing.
+ *  3. `TIEN VAO` / `NHAN TIEN` — "money in" / "received money" phrasing.
+ *  4. `NAP` — the original spec pattern: `NAP\s*(\d+)`, tolerant of thousand
+ *     separators (`NAP 1.500.000`).
+ *
+ * `NAP` is deliberately tried LAST: a bare "NAP <digits>" is ambiguous —
+ * in this app's original convention the digits are the amount, but shop
+ * conventions like Keybox use "NAP <telegram user id>" as the transfer
+ * memo, where the real amount is an explicit signed credit elsewhere in
+ * the same notification ("+150,000 VND ... ND: NAP 5337611583"). The
+ * unambiguous phrasings above must win, otherwise the user id would be
+ * reported as the deposit amount.
  *
  * Pure Kotlin (java.text.Normalizer only) — unit-testable on the JVM.
  */
@@ -36,10 +44,10 @@ object DepositDetector {
     private val AMOUNT = """([0-9][0-9.,]*)"""
 
     private val RULES: List<Pair<String, Regex>> = listOf(
-        "NAP" to Regex("""NAP\s*$AMOUNT"""),
         "SO_DU_TANG" to Regex("""SO DU TANG\s*:?\s*\+?\s*$AMOUNT"""),
         "PLUS_VND" to Regex("""\+\s*$AMOUNT\s*(?:VND|DONG|D)\b"""),
         "TIEN_VAO" to Regex("""(?:TIEN VAO|NHAN TIEN|NHAN DUOC)[^0-9]{0,30}\+?\s*$AMOUNT"""),
+        "NAP" to Regex("""NAP\s*$AMOUNT"""),
     )
 
     private val BALANCE_PATTERNS: List<Regex> = listOf(

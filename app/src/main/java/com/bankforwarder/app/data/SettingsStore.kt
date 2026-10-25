@@ -77,7 +77,9 @@ class SettingsStore(context: Context) {
     }
 
     suspend fun setWebhookSecret(secret: String) {
-        store.edit { it[KEY_WEBHOOK_SECRET] = secret }
+        // Trim like the URL setters: a pasted trailing space/newline
+        // would silently break every HMAC signature (server says 401).
+        store.edit { it[KEY_WEBHOOK_SECRET] = secret.trim() }
     }
 
     suspend fun setForwardAllFromSelected(enabled: Boolean) {
