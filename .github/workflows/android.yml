@@ -1,0 +1,53 @@
+name: Android APK
+
+# Builds the release APK whenever a version tag (v*) is pushed, and
+# publishes it to that tag's GitHub Release so the in-app update check
+# (UpdateChecker.FEED_URL -> releases/latest) finds it. Can also be run
+# manually from the Actions tab (artifact only, no release).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Run unit tests
+        run: gradle testDebugUnitTest --console=plain
+
+      - name: Build release APK
+        run: gradle assembleRelease --console=plain
+
+      - name: Stage APK
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then VERSION="dev-${GITHUB_SHA::7}"; fi
+          cp app/build/outputs/apk/release/app-release.apk "BankForwarder-v${VERSION}.apk"
+          ls -la BankForwarder-*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bankforwarder-apk
+          path: BankForwarder-*.apk
+
+      - name: Publish to GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: BankForwarder-*.apk
+          generate_release_notes: true

@@ -2,6 +2,7 @@ package com.bankforwarder.app
 
 import android.app.Application
 import com.bankforwarder.app.data.SettingsStore
+import com.bankforwarder.app.net.UpdateClient
 import com.bankforwarder.app.net.WebhookClient
 
 /** Tiny manual service locator — no DI framework needed at this size. */
@@ -12,6 +13,8 @@ object AppGraph {
         get() = checkNotNull(_settingsStore) { "AppGraph.init() was not called" }
 
     val webhookClient: WebhookClient by lazy { WebhookClient() }
+
+    val updateClient: UpdateClient by lazy { UpdateClient() }
 
     fun init(application: Application) {
         if (_settingsStore == null) {

@@ -12,13 +12,31 @@ android {
         applicationId = "com.bankforwarder.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // One committed throwaway keystore for every build (local + CI), so
+    // release APKs always carry the SAME signature and Android accepts
+    // install-over updates. It protects nothing beyond update continuity
+    // of this single-user tool — never reuse it anywhere else.
+    signingConfigs {
+        create("stable") {
+            storeFile = rootProject.file("keystore/bankforwarder.p12")
+            storePassword = "bankforwarder"
+            keyAlias = "bankforwarder"
+            keyPassword = "bankforwarder"
+            storeType = "PKCS12"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("stable")
+        }
         release {
+            signingConfig = signingConfigs.getByName("stable")
             // Keep the build simple and debuggable; rules file is present if
             // you later enable shrinking.
             isMinifyEnabled = false

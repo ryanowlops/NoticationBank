@@ -1,6 +1,8 @@
 package com.bankforwarder.app.ui
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -45,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.bankforwarder.app.core.BankApps
+import com.bankforwarder.app.core.UpdateChecker
 import com.bankforwarder.app.data.LogEntry
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -93,6 +96,16 @@ fun MainScreen(viewModel: MainViewModel) {
             }
 
             item {
+                UpdateCard(
+                    currentVersion = remember { viewModel.currentVersionName() },
+                    update = state.update,
+                    checking = state.updateChecking,
+                    onCheck = { viewModel.checkForUpdate(manual = true) },
+                    context = context,
+                )
+            }
+
+            item {
                 WebhookCard(
                     savedUrl = state.settings.webhookUrl,
                     savedFallbackUrl = state.settings.fallbackWebhookUrl,
@@ -133,6 +146,56 @@ fun MainScreen(viewModel: MainViewModel) {
             item { Spacer(Modifier.height(8.dp)) }
         }
     }
+}
+
+@Composable
+private fun UpdateCard(
+    currentVersion: String?,
+    update: UpdateChecker.UpdateInfo?,
+    checking: Boolean,
+    onCheck: () -> Unit,
+    context: Context,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text("App version", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Current version: v${currentVersion ?: "?"}",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (update != null) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "🎉 Update available: v${update.version}",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { openExternalUrl(context, update.apkUrl ?: update.pageUrl) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Download APK v${update.version}") }
+            } else {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onCheck,
+                    enabled = !checking,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (checking) "Checking…" else "Check for updates") }
+            }
+        }
+    }
+}
+
+/** Opens [url] in the browser (used for the release APK / release page). */
+private fun openExternalUrl(context: Context, url: String?) {
+    if (url.isNullOrBlank()) return
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }
 }
 
 @Composable

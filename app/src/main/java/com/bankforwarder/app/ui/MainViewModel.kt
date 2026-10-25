@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bankforwarder.app.AppGraph
 import com.bankforwarder.app.core.BankApps
+import com.bankforwarder.app.core.UpdateChecker
 import com.bankforwarder.app.data.LogEntry
 import com.bankforwarder.app.data.SettingsSnapshot
 import com.bankforwarder.app.net.WebhookPayload
@@ -21,13 +22,20 @@ data class MainUiState(
     val log: List<LogEntry> = emptyList(),
     val testInFlight: Boolean = false,
     val message: String? = null,
+    val update: UpdateChecker.UpdateInfo? = null,
+    val updateChecking: Boolean = false,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val store = AppGraph.settingsStore
 
-    private data class Transient(val testInFlight: Boolean = false, val message: String? = null)
+    private data class Transient(
+        val testInFlight: Boolean = false,
+        val message: String? = null,
+        val update: UpdateChecker.UpdateInfo? = null,
+        val updateChecking: Boolean = false,
+    )
 
     private val transient = MutableStateFlow(Transient())
 
@@ -38,8 +46,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 log = log,
                 testInFlight = t.testInFlight,
                 message = t.message,
+                update = t.update,
+                updateChecking = t.updateChecking,
             )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MainUiState())
+
+    init {
+        // Silent check on launch; the UpdateCard banner appears when the
+        // feed reports a strictly newer version than the installed one.
+        checkForUpdate(manual = false)
+    }
+
+    /** Checks the release feed; [manual] also reports the outcome as a message. */
+    fun checkForUpdate(manual: Boolean = true) {
+        if (transient.value.updateChecking) return
+        viewModelScope.launch {
+            transient.value = transient.value.copy(updateChecking = true)
+            val info = AppGraph.updateClient.fetchLatest()
+            val current = currentVersionName()
+            val newer = info != null && current != null &&
+                UpdateChecker.isNewer(info.version, current)
+            transient.value = transient.value.copy(
+                updateChecking = false,
+                update = if (newer) info else null,
+            )
+            if (manual) {
+                showMessage(
+                    when {
+                        info == null -> "Update check failed — no response from the feed"
+                        newer -> "Update available: v${info!!.version}"
+                        else -> "You're on the latest version (v${current ?: "?"})"
+                    }
+                )
+            }
+        }
+    }
+
+    /** Installed versionName (e.g. "1.2.0"), null when unreadable. */
+    fun currentVersionName(): String? = try {
+        val context = getApplication<Application>()
+        @Suppress("DEPRECATION")
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName
+    } catch (e: Exception) {
+        null
+    }
 
     fun saveWebhookUrl(url: String) {
         viewModelScope.launch {
@@ -93,11 +143,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun sendTestWebhook() {
         if (transient.value.testInFlight) return
         viewModelScope.launch {
-            transient.value = Transient(testInFlight = true)
+            transient.value = transient.value.copy(testInFlight = true)
             val settings = store.current()
             val url = settings.webhookUrl
             if (url.isBlank()) {
-                transient.value = Transient()
+                transient.value = transient.value.copy(testInFlight = false)
                 showMessage("Save a webhook URL first")
                 return@launch
             }
@@ -125,7 +175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     note = "NAP",
                 )
             )
-            transient.value = Transient()
+            transient.value = transient.value.copy(testInFlight = false)
             showMessage(
                 if (result.success) {
                     "Test sent — HTTP ${result.httpStatus} (attempt ${result.attempts})"
