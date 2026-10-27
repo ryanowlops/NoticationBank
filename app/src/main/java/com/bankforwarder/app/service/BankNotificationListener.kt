@@ -13,8 +13,11 @@ import com.bankforwarder.app.net.WebhookPayload
 import com.bankforwarder.app.net.deliverWithFallback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -35,6 +38,12 @@ import kotlinx.coroutines.launch
  *     server confirms (see data/Outbox.kt for why retries are safe).
  *     The listener also stamps a heartbeat on connect and on every
  *     matched notification for the health watchdog.
+ *  7. Shade sweep (v1.3.1): on connect and every 15 minutes the
+ *     listener re-processes notifications still sitting in the shade
+ *     ([getActiveNotifications]) — a deposit that posted while the
+ *     listener was disconnected would otherwise never be seen again.
+ *     Duplicates are impossible: process-level dedupe, the outbox and
+ *     the server's event dedupe each guard one layer.
  */
 class BankNotificationListener : NotificationListenerService() {
 
@@ -42,6 +51,9 @@ class BankNotificationListener : NotificationListenerService() {
 
     /** key+text-hash -> forward time (ms). In-memory only; cleared on rebind. */
     private val recentForwards = LinkedHashMap<String, Long>()
+
+    /** Periodic shade-sweep loop, alive only while the listener is connected. */
+    private var sweepJob: Job? = null
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -52,11 +64,14 @@ class BankNotificationListener : NotificationListenerService() {
             AppGraph.settingsStore.markListenerHeartbeat(System.currentTimeMillis())
             OutboxDrainer.drain()
         }
+        sweepActiveNotifications()
+        startSweepLoop()
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         Log.w(TAG, "Notification listener disconnected — requesting rebind")
+        sweepJob?.cancel()
         // Android can silently drop listener bindings; ask the system to rebind.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             requestRebind(ComponentName(this, BankNotificationListener::class.java))
@@ -64,6 +79,15 @@ class BankNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        processNotification(sbn)
+    }
+
+    /**
+     * The full forward pipeline for one notification — shared by the
+     * live callback and the shade sweep so both paths behave (and
+     * dedupe) identically.
+     */
+    private fun processNotification(sbn: StatusBarNotification) {
         val packageName = sbn.packageName ?: return
         if (packageName == applicationContext.packageName) return
 
@@ -159,6 +183,36 @@ class BankNotificationListener : NotificationListenerService() {
         }
     }
 
+    /**
+     * Re-processes notifications still sitting in the shade. Catches
+     * deposits that posted while this listener was disconnected or
+     * killed — Android keeps them displayed, but the live callback
+     * never fires for them again. Only fresh items (see [SweepPolicy])
+     * are considered, and the regular pipeline filters by package,
+     * deposit content and dedupe, so a sweep is cheap and safe.
+     */
+    private fun sweepActiveNotifications() {
+        val actives = runCatching { activeNotifications }.getOrNull() ?: return
+        val now = System.currentTimeMillis()
+        var swept = 0
+        for (sbn in actives) {
+            if (!SweepPolicy.isFresh(sbn.postTime, now)) continue
+            swept++
+            processNotification(sbn)
+        }
+        if (swept > 0) Log.i(TAG, "Shade sweep processed $swept notification(s)")
+    }
+
+    private fun startSweepLoop() {
+        sweepJob?.cancel()
+        sweepJob = serviceScope.launch {
+            while (isActive) {
+                delay(SWEEP_INTERVAL_MS)
+                sweepActiveNotifications()
+            }
+        }
+    }
+
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         Log.d(TAG, "Notification removed: ${sbn.packageName}")
     }
@@ -200,5 +254,16 @@ class BankNotificationListener : NotificationListenerService() {
     companion object {
         private const val TAG = "BankNotifListener"
         private const val DEDUPE_WINDOW_MS = 5 * 60 * 1000L
+        private const val SWEEP_INTERVAL_MS = 15 * 60 * 1000L
     }
+}
+
+/** Which shade notifications the sweep may forward — pure, JVM-testable. */
+object SweepPolicy {
+
+    /** Ignore shade items older than 48h — almost certainly stale. */
+    const val MAX_AGE_MS = 48 * 60 * 60 * 1000L
+
+    fun isFresh(postTime: Long, now: Long): Boolean =
+        postTime > 0 && now - postTime <= MAX_AGE_MS
 }
