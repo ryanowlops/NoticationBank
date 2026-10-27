@@ -10,6 +10,7 @@ import com.bankforwarder.app.AppGraph
 import com.bankforwarder.app.core.DepositDetector
 import com.bankforwarder.app.data.LogEntry
 import com.bankforwarder.app.net.WebhookPayload
+import com.bankforwarder.app.net.deliverWithFallback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,6 +30,11 @@ import kotlinx.coroutines.launch
  *  5. Async POST via [com.bankforwarder.app.net.WebhookClient] (max 3
  *     attempts, optional HMAC signing), then the fallback URL if configured
  *     and the primary failed. The outcome lands in the activity log.
+ *  6. Reliability (v1.3): a FAILED delivery is not dropped — it goes to
+ *     the persistent outbox and [OutboxDrainer] retries it until the
+ *     server confirms (see data/Outbox.kt for why retries are safe).
+ *     The listener also stamps a heartbeat on connect and on every
+ *     matched notification for the health watchdog.
  */
 class BankNotificationListener : NotificationListenerService() {
 
@@ -40,6 +46,12 @@ class BankNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.i(TAG, "Notification listener connected")
+        // A (re)connect is proof of life for the watchdog, and a good
+        // moment to flush anything queued while we were away.
+        serviceScope.launch {
+            AppGraph.settingsStore.markListenerHeartbeat(System.currentTimeMillis())
+            OutboxDrainer.drain()
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -104,24 +116,30 @@ class BankNotificationListener : NotificationListenerService() {
                 return@launch
             }
 
-            var result = AppGraph.webhookClient.postWithRetry(
-                settings.webhookUrl, payload, settings.webhookSecret,
-            )
-            var usedFallback = false
-            if (!result.success && settings.fallbackWebhookUrl.isNotBlank()) {
-                Log.w(TAG, "Primary webhook failed — trying fallback URL")
-                val fallbackResult = AppGraph.webhookClient.postWithRetry(
-                    settings.fallbackWebhookUrl, payload, settings.webhookSecret,
-                )
-                result = fallbackResult.copy(attempts = result.attempts + fallbackResult.attempts)
-                usedFallback = true
-            }
+            val outcome = deliverWithFallback(AppGraph.webhookClient, settings, payload)
+            val result = outcome.result
 
             Log.i(
                 TAG,
                 "Webhook POST -> status=${result.httpStatus} attempts=${result.attempts} " +
-                    "success=${result.success} fallback=$usedFallback error=${result.error}"
+                    "success=${result.success} fallback=${outcome.usedFallback} error=${result.error}"
             )
+            val now = System.currentTimeMillis()
+            store.markListenerHeartbeat(now)
+            var queued = false
+            if (result.success) {
+                store.markForwardOk(now)
+            } else {
+                // The v1.3 change that matters most: a failed delivery
+                // is QUEUED, not dropped. The drainer (retry worker,
+                // periodic health check, next listener connect) keeps
+                // trying until the server confirms; the receiver
+                // de-duplicates, so retries can never double-credit.
+                store.enqueueOutbox(payload, result.attempts)
+                WorkScheduler.scheduleOutboxRetry(applicationContext)
+                queued = true
+                Log.w(TAG, "Delivery failed — queued in outbox for retry")
+            }
             store.appendLog(
                 LogEntry(
                     packageName = packageName,
@@ -133,7 +151,8 @@ class BankNotificationListener : NotificationListenerService() {
                     success = result.success,
                     note = listOfNotNull(
                         payload.rule,
-                        if (usedFallback) "fallback" else null,
+                        if (outcome.usedFallback) "fallback" else null,
+                        if (queued) "queued" else null,
                     ).joinToString(" · "),
                 )
             )

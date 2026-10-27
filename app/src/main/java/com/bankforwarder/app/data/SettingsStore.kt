@@ -5,10 +5,12 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.bankforwarder.app.core.BankApps
+import com.bankforwarder.app.net.WebhookPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -65,6 +67,14 @@ class SettingsStore(context: Context) {
     val logEntries: Flow<List<LogEntry>> = store.data.map { prefs ->
         LogCodec.decode(prefs[KEY_LOG])
     }
+
+    /** Deliveries that failed and are waiting for a retry (oldest first). */
+    val outboxItems: Flow<List<OutboxItem>> = store.data.map { prefs ->
+        OutboxCodec.decode(prefs[KEY_OUTBOX])
+    }
+
+    /** When the last webhook delivery succeeded (any path), null if never. */
+    val lastForwardOkAt: Flow<Long?> = store.data.map { prefs -> prefs[KEY_LAST_FORWARD_OK] }
 
     suspend fun current(): SettingsSnapshot = settings.first()
 
@@ -126,6 +136,64 @@ class SettingsStore(context: Context) {
         store.edit { it.remove(KEY_LOG) }
     }
 
+    // --- Outbox + health state (v1.3) ---
+
+    suspend fun currentOutbox(): List<OutboxItem> = outboxItems.first()
+
+    /** Queues a failed delivery for retry (replaces any copy of the same event). */
+    suspend fun enqueueOutbox(payload: WebhookPayload, attempts: Int) {
+        store.edit { prefs ->
+            val items = OutboxCodec.decode(prefs[KEY_OUTBOX])
+            val item = OutboxItem(
+                payload = payload,
+                enqueuedAt = System.currentTimeMillis(),
+                attempts = attempts,
+            )
+            prefs[KEY_OUTBOX] = OutboxCodec.encode(OutboxQueue.upsert(items, item))
+        }
+    }
+
+    suspend fun removeOutbox(item: OutboxItem) {
+        store.edit { prefs ->
+            val items = OutboxCodec.decode(prefs[KEY_OUTBOX])
+            prefs[KEY_OUTBOX] = OutboxCodec.encode(OutboxQueue.remove(items, item))
+        }
+    }
+
+    suspend fun bumpOutboxAttempts(item: OutboxItem, extra: Int) {
+        store.edit { prefs ->
+            val items = OutboxCodec.decode(prefs[KEY_OUTBOX])
+            prefs[KEY_OUTBOX] = OutboxCodec.encode(OutboxQueue.bumpAttempts(items, item, extra))
+        }
+    }
+
+    /** Records a successful delivery (immediate or drained) for the status screen. */
+    suspend fun markForwardOk(atMs: Long) {
+        store.edit { it[KEY_LAST_FORWARD_OK] = atMs }
+    }
+
+    /** Records that the notification listener was alive at [atMs]. */
+    suspend fun markListenerHeartbeat(atMs: Long) {
+        store.edit { it[KEY_LISTENER_HEARTBEAT] = atMs }
+    }
+
+    suspend fun listenerHeartbeatAt(): Long? =
+        store.data.map { it[KEY_LISTENER_HEARTBEAT] }.first()
+
+    /** Last time the watchdog raised a local alert of [kind] (throttling). */
+    suspend fun healthAlertAt(kind: String): Long? =
+        store.data.map { it[alertKey(kind)] }.first()
+
+    suspend fun markHealthAlert(kind: String, atMs: Long) {
+        store.edit { it[alertKey(kind)] = atMs }
+    }
+
+    private fun alertKey(kind: String) = when (kind) {
+        HealthAlertKind.ACCESS -> KEY_ALERT_ACCESS
+        HealthAlertKind.STUCK -> KEY_ALERT_STUCK
+        else -> KEY_ALERT_ACCESS
+    }
+
     private fun Preferences.toSnapshot(): SettingsSnapshot = SettingsSnapshot(
         webhookUrl = this[KEY_WEBHOOK_URL] ?: "",
         fallbackWebhookUrl = this[KEY_FALLBACK_URL] ?: "",
@@ -145,5 +213,17 @@ class SettingsStore(context: Context) {
         val KEY_SELECTED_PACKAGES = stringSetPreferencesKey("selected_packages")
         val KEY_CUSTOM_PACKAGES = stringSetPreferencesKey("custom_packages")
         val KEY_LOG = stringPreferencesKey("activity_log")
+        val KEY_OUTBOX = stringPreferencesKey("outbox_queue")
+        val KEY_LAST_FORWARD_OK = longPreferencesKey("last_forward_ok_at")
+        val KEY_LISTENER_HEARTBEAT = longPreferencesKey("listener_heartbeat_at")
+        val KEY_ALERT_ACCESS = longPreferencesKey("health_alert_access_at")
+        val KEY_ALERT_STUCK = longPreferencesKey("health_alert_stuck_at")
+
     }
+}
+
+/** Kinds of watchdog alerts, throttled independently in [SettingsStore]. */
+object HealthAlertKind {
+    const val ACCESS = "access"
+    const val STUCK = "stuck"
 }

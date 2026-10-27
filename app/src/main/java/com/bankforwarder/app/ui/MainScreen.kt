@@ -1,8 +1,14 @@
 package com.bankforwarder.app.ui
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -72,6 +78,15 @@ fun MainScreen(viewModel: MainViewModel) {
     }
     val listenerEnabled = remember(resumeTick) { isNotificationListenerEnabled(context) }
     val batteryExempt = remember(resumeTick) { isIgnoringBatteryOptimizations(context) }
+    // Health-alert notifications need a runtime grant on Android 13+.
+    val alertsGranted = remember(resumeTick) {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+    val alertsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { resumeTick++ }
 
     Scaffold(
         topBar = {
@@ -91,6 +106,15 @@ fun MainScreen(viewModel: MainViewModel) {
                 StatusCard(
                     listenerEnabled = listenerEnabled,
                     batteryExempt = batteryExempt,
+                    outboxCount = state.outboxCount,
+                    lastForwardOkAt = state.lastForwardOkAt,
+                    alertsGranted = alertsGranted,
+                    onRetryOutbox = viewModel::retryOutboxNow,
+                    onRequestAlerts = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            alertsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
                     context = context,
                 )
             }
@@ -202,6 +226,11 @@ private fun openExternalUrl(context: Context, url: String?) {
 private fun StatusCard(
     listenerEnabled: Boolean,
     batteryExempt: Boolean,
+    outboxCount: Int,
+    lastForwardOkAt: Long?,
+    alertsGranted: Boolean,
+    onRetryOutbox: () -> Unit,
+    onRequestAlerts: () -> Unit,
     context: Context,
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -239,6 +268,55 @@ private fun StatusCard(
                     onClick = { requestIgnoreBatteryOptimizations(context) },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Ignore battery optimisation") }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(16.dp))
+
+            // Delivery queue (v1.3): failed deliveries retry themselves,
+            // this row is how the user SEES that the safety net exists —
+            // and how long it has been since the last confirmed delivery.
+            StatusRow(
+                label = "Delivery queue",
+                ok = outboxCount == 0,
+                okText = "Empty — every deposit delivered",
+                badText = "$outboxCount waiting — retrying automatically",
+            )
+            if (outboxCount > 0) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onRetryOutbox,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Retry now") }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Last delivered: " + (lastForwardOkAt?.let {
+                    SimpleDateFormat("HH:mm dd/MM/yyyy", Locale.getDefault()).format(Date(it))
+                } ?: "never"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Spacer(Modifier.height(16.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(16.dp))
+
+                StatusRow(
+                    label = "Health alerts",
+                    ok = alertsGranted,
+                    okText = "On — you'll be warned if forwarding breaks",
+                    badText = "Off — the watchdog can't warn you if forwarding breaks",
+                )
+                if (!alertsGranted) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onRequestAlerts,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Allow alerts") }
+                }
             }
         }
     }

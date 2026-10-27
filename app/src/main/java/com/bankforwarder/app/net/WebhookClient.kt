@@ -46,7 +46,7 @@ class WebhookClient(
                         .url(url)
                         .post(json.toRequestBody(JSON_MEDIA_TYPE))
                         .header("Content-Type", "application/json")
-                        .header("User-Agent", "BankWebhookForwarder/1.1")
+                        .header("User-Agent", "BankWebhookForwarder/1.3")
                         .header("X-Bank-Forwarder-Event", "bank.notification")
                     if (secret.isNotBlank()) {
                         builder.header(

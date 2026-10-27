@@ -9,6 +9,8 @@ import com.bankforwarder.app.core.UpdateChecker
 import com.bankforwarder.app.data.LogEntry
 import com.bankforwarder.app.data.SettingsSnapshot
 import com.bankforwarder.app.net.WebhookPayload
+import com.bankforwarder.app.net.deliverWithFallback
+import com.bankforwarder.app.service.OutboxDrainer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -20,6 +22,10 @@ import kotlinx.coroutines.launch
 data class MainUiState(
     val settings: SettingsSnapshot = SettingsSnapshot(),
     val log: List<LogEntry> = emptyList(),
+    /** Failed deliveries still waiting in the outbox (v1.3). */
+    val outboxCount: Int = 0,
+    /** When the last delivery succeeded, null if never (v1.3). */
+    val lastForwardOkAt: Long? = null,
     val testInFlight: Boolean = false,
     val message: String? = null,
     val update: UpdateChecker.UpdateInfo? = null,
@@ -40,10 +46,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val transient = MutableStateFlow(Transient())
 
     val uiState: StateFlow<MainUiState> =
-        combine(store.settings, store.logEntries, transient) { settings, log, t ->
+        combine(
+            store.settings, store.logEntries, store.outboxItems,
+            store.lastForwardOkAt, transient,
+        ) { settings, log, outbox, lastOk, t ->
             MainUiState(
                 settings = settings,
                 log = log,
+                outboxCount = outbox.size,
+                lastForwardOkAt = lastOk,
                 testInFlight = t.testInFlight,
                 message = t.message,
                 update = t.update,
@@ -201,16 +212,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 timestamp = entry.timestamp,
                 rule = entry.note.substringBefore(" · ").ifBlank { null },
             )
-            var result = AppGraph.webhookClient.postWithRetry(
-                settings.webhookUrl, payload, settings.webhookSecret,
-            )
-            var usedFallback = false
-            if (!result.success && settings.fallbackWebhookUrl.isNotBlank()) {
-                val fb = AppGraph.webhookClient.postWithRetry(
-                    settings.fallbackWebhookUrl, payload, settings.webhookSecret,
-                )
-                result = fb.copy(attempts = result.attempts + fb.attempts)
-                usedFallback = true
+            val outcome = deliverWithFallback(AppGraph.webhookClient, settings, payload)
+            val result = outcome.result
+            if (result.success) {
+                store.markForwardOk(System.currentTimeMillis())
             }
             store.appendLog(
                 entry.copy(
@@ -221,13 +226,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     note = listOfNotNull(
                         entry.note.substringBefore(" · ").ifBlank { null },
                         "resend",
-                        if (usedFallback) "fallback" else null,
+                        if (outcome.usedFallback) "fallback" else null,
                     ).joinToString(" · "),
                 )
             )
             showMessage(
                 if (result.success) "Resent — HTTP ${result.httpStatus}"
                 else "Resend failed — ${result.error ?: "no response"}"
+            )
+        }
+    }
+
+    /** "Retry now" on the status card: drains the outbox immediately. */
+    fun retryOutboxNow() {
+        viewModelScope.launch {
+            OutboxDrainer.drain()
+            val remaining = store.currentOutbox().size
+            showMessage(
+                if (remaining == 0) "Delivery queue cleared — everything delivered"
+                else "Still $remaining delivery(ies) waiting — will keep retrying automatically"
             )
         }
     }

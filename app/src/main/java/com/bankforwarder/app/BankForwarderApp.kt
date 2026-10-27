@@ -4,6 +4,7 @@ import android.app.Application
 import com.bankforwarder.app.data.SettingsStore
 import com.bankforwarder.app.net.UpdateClient
 import com.bankforwarder.app.net.WebhookClient
+import com.bankforwarder.app.service.WorkScheduler
 
 /** Tiny manual service locator — no DI framework needed at this size. */
 object AppGraph {
@@ -27,5 +28,9 @@ class BankForwarderApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppGraph.init(this)
+        // Periodic watchdog + outbox drain (v1.3). WorkManager keeps
+        // the schedule across reboots; KEEP policy makes this a no-op
+        // when the work is already scheduled.
+        WorkScheduler.scheduleAll(this)
     }
 }

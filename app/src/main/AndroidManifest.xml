@@ -6,6 +6,10 @@
     <!-- Needed to ask the system to exempt the app from battery optimisation,
          so the listener service is not killed in the background. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- The health watchdog warns the user with a local notification when
+         forwarding breaks (listener access revoked, deliveries stuck).
+         Runtime-granted on Android 13+. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:name=".BankForwarderApp"
